@@ -30,7 +30,7 @@ def check_split(split_name, subfolders):
         print(f"  {name}: {len(files)} files")
 
     if len(set(counts.values())) > 1:
-        print(f"  WARNING: mismatched counts across subfolders -- "
+        print(f"  WARNING.... "
               f"every subfolder should have one file per image: {counts}")
 
     return counts
@@ -56,17 +56,14 @@ def inspect_one_pair(split_name, image_subfolder, annotation_subfolder):
           f"range=[{annotation.min()}, {annotation.max()}]")
 
     if image.shape[:2] != annotation.shape[:2]:
-        print("    WARNING: image and annotation spatial size don't match!")
+        print("    image and annotation spatial size dont match")
     else:
         print("    Image and annotation sizes match.")
 
 
 if __name__ == "__main__":
     if not os.path.isdir(DATA_ROOT):
-        print(f"'{DATA_ROOT}' not found. Download DRIVE from "
-              f"https://drive.grand-challenge.org/ (or the Kaggle mirror) "
-              f"and place it there, following the layout in this file's "
-              f"docstring, before running this again.")
+        print(f"'{DATA_ROOT}' not found")
     else:
         check_split("training", ["images", "1st_manual", "mask"])
         check_split("test", ["images", "1st_manual", "2nd_manual", "mask"])

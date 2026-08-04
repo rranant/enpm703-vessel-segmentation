@@ -1,19 +1,3 @@
-"""
-U-Net baseline architecture for retinal vessel segmentation (ENPM703 project).
-
-Matches the spec from the milestone report:
-- Encoder: 4 downsampling stages, double-conv blocks, channels 64/128/256/512
-- Bottleneck: 1024 channels
-- Decoder: symmetric, with skip connections concatenating encoder features
-- Output: 1x1 conv + sigmoid -> per-pixel vessel probability
-
-Input assumed: single-channel (green channel + CLAHE), 48x48 patches.
-If the real preprocessing pipeline turns out to feed something different
-(e.g. multiple channels, a different patch size), only `in_channels` below
-and the dummy input in the sanity check need to change -- the architecture
-itself doesn't care.
-"""
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -42,26 +26,26 @@ class UNet(nn.Module):
         super().__init__()
         self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
 
-        # Encoder (downsampling path)
+        # encoder
         self.encoder_blocks = nn.ModuleList()
         ch = in_channels
         for f in features:
             self.encoder_blocks.append(DoubleConv(ch, f))
             ch = f
 
-        # Bottleneck: 512 -> 1024 channels
+        # bottleneck: 512 -> 1024 channels
         self.bottleneck = DoubleConv(features[-1], features[-1] * 2)
 
-        # Decoder (upsampling path)
+        # decoder 
         self.upconvs = nn.ModuleList()
         self.decoder_blocks = nn.ModuleList()
         ch = features[-1] * 2
         for f in reversed(features):
             self.upconvs.append(nn.ConvTranspose2d(ch, f, kernel_size=2, stride=2))
-            self.decoder_blocks.append(DoubleConv(f * 2, f))  # *2: concatenated with skip connection
+            self.decoder_blocks.append(DoubleConv(f * 2, f))  # *2: concatenated w skip connection
             ch = f
 
-        # Final 1x1 conv + sigmoid -> per-pixel vessel probability
+        # final 1x1 conv + sigmoid -> per-pixel vessel probabliity
         self.final_conv = nn.Conv2d(features[0], out_channels, kernel_size=1)
 
     def forward(self, x):
@@ -74,14 +58,13 @@ class UNet(nn.Module):
 
         x = self.bottleneck(x)
 
-        skip_connections = skip_connections[::-1]  # reverse: deepest skip first
+        skip_connections = skip_connections[::-1]  # reverse
 
         for i in range(len(self.decoder_blocks)):
             x = self.upconvs[i](x)
             skip = skip_connections[i]
             if x.shape[2:] != skip.shape[2:]:
-                # Safety net for odd input sizes that don't divide evenly by 16.
-                # Shouldn't trigger for 48x48 (48 / 2^4 = 3, divides cleanly).
+                # just in case for odd input sizes which don't divide evenly by 16.
                 x = F.interpolate(x, size=skip.shape[2:])
             x = torch.cat([skip, x], dim=1)
             x = self.decoder_blocks[i](x)
@@ -90,7 +73,6 @@ class UNet(nn.Module):
 
 
 if __name__ == "__main__":
-    # Sanity check: does a forward pass run and produce the right shape?
     model = UNet(in_channels=1, out_channels=1)
     n_params = sum(p.numel() for p in model.parameters())
 
@@ -104,4 +86,4 @@ if __name__ == "__main__":
 
     assert output.shape == dummy_input.shape, "Output shape doesn't match input!"
     assert 0.0 <= output.min() and output.max() <= 1.0, "Sigmoid output out of [0,1] range!"
-    print("\nAll sanity checks passed.")
+    print("\nCheck passed.")
