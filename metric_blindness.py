@@ -355,3 +355,178 @@ def pair_predictions(pred_dir, images, annots, fovs):
     if not preds:
         raise FileNotFoundError(f"no matched predictions found in {pred_dir}")
     return preds, gts, fvs
+
+
+# ================================================================
+# v2 BIOMARKERS -- fixed reference skeleton
+#
+# v1's branch_point_count() recomputes the skeleton on every mask. Ragged
+# prediction/corruption boundaries spawn phantom junctions, so a topology-
+# preserving change (boundary_thinning) spuriously looks like it damages the
+# branching pattern. Measured: ~8 phantom junctions on a straight bar with
+# zero real branches. That inverted the v1 result.
+#
+# v2 fix: compute the reference skeleton and its junctions ONCE on clean GT.
+# Then for any mask, ask which of those fixed reference structures survive.
+# The reference never moves, so ragged boundaries cannot invent junctions.
+# ================================================================
+
+def reference_skeleton(gt, fov):
+    """Skeleton + junction set of the CLEAN GT. Compute once, reuse for all masks.
+
+    Returns a dict carrying everything the survival metrics need:
+      skel            : bool skeleton of clean GT
+      junctions       : bool mask of deduplicated junction pixels on that skeleton
+      junction_labels : labelled junction clusters (for per-junction survival)
+      n_junctions     : int, number of reference junctions
+      n_skel_px       : int, skeleton length in pixels
+    """
+    import numpy as np
+    from scipy import ndimage
+    from skimage.morphology import skeletonize
+
+    g = gt & fov
+    skel = skeletonize(g).astype(np.uint8)
+    kernel = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]])
+    neigh = ndimage.convolve(skel, kernel, mode="constant")
+    junc = (skel == 1) & (neigh >= 3)
+    labels, n = ndimage.label(junc, structure=np.ones((3, 3)))
+    return {
+        "skel": skel.astype(bool),
+        "junctions": junc,
+        "junction_labels": labels,
+        "n_junctions": int(n),
+        "n_skel_px": int(skel.sum()),
+    }
+
+
+def surviving_junctions(mask, ref, tol=1):
+    """How many of the reference GT junctions still sit on vessel in `mask`.
+
+    A reference junction survives if any pixel of its cluster is still covered
+    by the mask (dilated by `tol` to allow 1px slack from thresholding). This
+    counts junctions against a FIXED reference, so a mask cannot invent new
+    ones -- the phantom-junction failure mode is gone by construction.
+
+    Returns (n_surviving, fraction_surviving).
+    """
+    import numpy as np
+    from scipy import ndimage
+
+    if ref["n_junctions"] == 0:
+        return 0, float("nan")
+    cover = ndimage.binary_dilation(mask, iterations=tol) if tol > 0 else mask
+    labels = ref["junction_labels"]
+    survived = 0
+    for j in range(1, ref["n_junctions"] + 1):
+        if cover[labels == j].any():
+            survived += 1
+    return survived, survived / ref["n_junctions"]
+
+
+def connected_tree_fraction(mask, ref):
+    """Fraction of the reference skeleton that stays in ONE connected piece
+    reachable through `mask`.
+
+    Intuition: overlay the clean-GT skeleton on the mask, keep only skeleton
+    pixels the mask still covers, find that survivor set's largest connected
+    component, and report its size over the full reference skeleton length.
+    A single targeted cut severs everything downstream, so this collapses under
+    cuts but stays ~1.0 under topology-preserving thinning.
+
+    Returns fraction in [0, 1].
+    """
+    import numpy as np
+    from scipy import ndimage
+
+    skel = ref["skel"]
+    if skel.sum() == 0:
+        return float("nan")
+    on_vessel = skel & mask                      # skeleton pixels still covered
+    if on_vessel.sum() == 0:
+        return 0.0
+    lab, n = ndimage.label(on_vessel, structure=np.ones((3, 3)))
+    if n == 0:
+        return 0.0
+    largest = max(range(1, n + 1), key=lambda k: int((lab == k).sum()))
+    return int((lab == largest).sum()) / int(skel.sum())
+
+
+def propagation_experiment_v2(gt_path, fov_path,
+                              cut_counts=(10, 25, 50, 100, 200), seed=0):
+    """Matched-budget corruption measured through v2 (fixed-reference) biomarkers.
+
+    Same corruption design as v1 (targeted_cuts vs boundary_thinning at equal
+    pixel budget), but topology is scored against a reference skeleton fixed on
+    clean GT. This is the version whose synthetic validation gave the clean
+    separation (cuts destroy connected-tree fraction and junctions; thinning
+    leaves both intact) at matched Dice.
+
+    Returns a list of dicts, one per (budget x mode).
+    """
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    gt = load_binary(gt_path) & load_binary(fov_path)
+    fov = load_binary(fov_path)
+    ref = reference_skeleton(gt, fov)
+
+    rows = []
+    for nc in cut_counts:
+        cut, budget = targeted_cuts(gt, nc, rng)
+        thin, _ = boundary_thinning(gt, budget, rng)
+        for mode, m in (("targeted_cuts", cut), ("boundary_thinning", thin)):
+            surv_n, surv_frac = surviving_junctions(m, ref)
+            rows.append({
+                "n_cuts": nc,
+                "pixels_removed": budget,
+                "pct_removed": 100 * budget / gt.sum(),
+                "mode": mode,
+                "dice": dice(m, gt),
+                # v2 topology biomarkers, against the fixed reference:
+                "ref_junctions": ref["n_junctions"],
+                "surviving_junctions": surv_n,
+                "surviving_junction_frac": surv_frac,
+                "connected_tree_frac": connected_tree_fraction(m, ref),
+                # density kept for the mirror-image contrast (blind to cuts):
+                "density": vessel_density(m, fov),
+            })
+    return rows
+
+
+def biomarkers_real(pred_dir, images, annots, fovs, threshold=0.5):
+    """Run v2 biomarkers on REAL model predictions (not corrupted GT).
+
+    This is the real-DRIVE version of the propagation claim. Instead of
+    corrupting GT, it takes the saved predictions from a trained arm and scores
+    each against that image's fixed GT reference skeleton. Compare two arms
+    (e.g. alpha=0 vs alpha=0.5) whose Dice is nearly identical and show the
+    biomarkers still differ.
+
+    pred_dir : a run's preds/ folder (train.py wrote <stem>_pred.png there)
+    images, annots, fovs : from index_split(data_root, "training")
+
+    Returns a pandas DataFrame, one row per matched image.
+    """
+    import numpy as np
+    import pandas as pd
+
+    pred_paths, gt_paths, fov_paths = pair_predictions(pred_dir, images, annots, fovs)
+    rows = []
+    for pp, gp, fp in zip(pred_paths, gt_paths, fov_paths):
+        pred = load_binary(pp)
+        gt = load_binary(gp)
+        fov = load_binary(fp)
+        ref = reference_skeleton(gt, fov)
+        surv_n, surv_frac = surviving_junctions(pred & fov, ref)
+        rows.append({
+            "image": pp.split("/")[-1].split("_")[0],
+            "dice": dice(pred & fov, gt & fov),
+            "cldice": cl_dice(pred & fov, gt & fov),
+            "ref_junctions": ref["n_junctions"],
+            "surviving_junctions": surv_n,
+            "surviving_junction_frac": surv_frac,
+            "connected_tree_frac": connected_tree_fraction(pred & fov, ref),
+            "density": vessel_density(pred, fov),
+            "density_gt": vessel_density(gt, fov),
+        })
+    return pd.DataFrame(rows)
